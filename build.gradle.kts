@@ -39,12 +39,19 @@ android {
         compose = true
     }
 
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+
     composeOptions {
         kotlinCompilerExtensionVersion = "1.5.3"
     }
 }
 
 dependencies {
+    // Google Play Billing: the SDK runs purchases itself
+    implementation("com.android.billingclient:billing:7.1.1")
+
     // Kotlin Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.7.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
@@ -65,6 +72,8 @@ dependencies {
 
     // Testing
     testImplementation("junit:junit:4.13.2")
+    // android.jar's org.json is a stub in local unit tests; use the real one.
+    testImplementation("org.json:json:20231013")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.7.3")
     androidTestImplementation("androidx.test.ext:junit:1.1.5")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.5.1")
@@ -75,7 +84,7 @@ publishing {
         create<MavenPublication>("release") {
             groupId = "com.subfay"
             artifactId = "subfay-android"
-            version = "1.0.0"
+            version = "2.0.0"
 
             afterEvaluate {
                 from(components["release"])
@@ -83,7 +92,7 @@ publishing {
 
             pom {
                 name.set("Subfay Android SDK")
-                description.set("Android SDK for Subfay entitlement management")
+                description.set("Android SDK for Subfay: Google Play purchases checked by Subfay, entitlements, offerings and paywall")
                 url.set("https://github.com/subfay/subfay-android")
 
                 licenses {
