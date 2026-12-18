@@ -515,6 +515,12 @@ Subfay.logout()  // Clears all cached data
 - **GitHub Issues**: https://github.com/subfay/subfay-android/issues
 - **Email**: support@subfay.com
 
+## Sample app
+
+[`sample/`](sample/README.md) is a Jetpack Compose app that runs each flow on its own screen, with a
+log of every call. Configure, identify and entitlements work today; paywall, purchase, restore and
+balances screens are in place and say they are not in the SDK yet.
+
 ## License
 
 MIT License - see LICENSE file for details
