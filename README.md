@@ -125,6 +125,25 @@ lifecycleScope.launch {
 }
 ```
 
+### 4. Name the user in store purchases
+
+This SDK does not run store transactions. When you start one with Play Billing,
+pass `Subfay.getStoreAccountToken()`, so Google's own notifications tell Subfay
+whose purchase it is:
+
+```kotlin
+val params = BillingFlowParams.newBuilder()
+    .setProductDetailsParamsList(productDetailsParams)
+    .setObfuscatedAccountId(Subfay.getStoreAccountToken()) // throws before identify()
+    .build()
+billingClient.launchBillingFlow(activity, params)
+```
+
+Validate the purchase through your server (`POST /iap/validate`) **before** you
+acknowledge or consume it. Call `queryPurchasesAsync` at app start and validate
+anything not yet acknowledged, so a purchase interrupted by a crash or a lost
+connection is not missed.
+
 ## Advanced Usage
 
 ### Observe Entitlement Changes (Flow)

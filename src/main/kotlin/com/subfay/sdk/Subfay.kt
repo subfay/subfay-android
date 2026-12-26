@@ -6,6 +6,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -67,15 +68,7 @@ object Subfay {
 
         SubfayLogger.log("Identifying user: $externalUserId", LogLevel.DEBUG)
 
-        val customer = Customer(
-            id = java.util.UUID.randomUUID().toString(),
-            externalId = externalUserId,
-            email = null,
-            displayName = null
-        )
-
-        currentCustomer = customer
-        cacheManager?.saveCustomer(customer)
+        val customer = authenticate(externalUserId)
 
         // Fetch entitlements after identification
         syncEntitlements()
@@ -89,6 +82,23 @@ object Subfay {
      */
     fun getCurrentCustomer(): Customer? {
         return currentCustomer ?: cacheManager?.loadCustomer()
+    }
+
+    /**
+     * The value to put into a store purchase so Google's own notifications name
+     * the user: `BillingFlowParams.Builder.setObfuscatedAccountId()`. It is the
+     * Subfay customer id, a UUID with no personal data.
+     * @throws SubfayException.AuthenticationError if no customer is identified
+     */
+    fun getStoreAccountToken(): String {
+        ensureConfigured()
+
+        // Older versions cached a made-up customer id, with no token next to it.
+        if (cacheManager?.loadToken() == null) {
+            throw SubfayException.AuthenticationError("No customer identified. Call identify() first.")
+        }
+        return getCurrentCustomer()?.id
+            ?: throw SubfayException.AuthenticationError("No customer identified. Call identify() first.")
     }
 
     /**
@@ -157,13 +167,51 @@ object Subfay {
         }
     }
 
+    private suspend fun authenticate(externalUserId: String): Customer {
+        val client = apiClient
+            ?: throw SubfayException.InvalidConfiguration("API client not initialized")
+        val cache = cacheManager
+            ?: throw SubfayException.InvalidConfiguration("Cache not initialized")
+
+        val (customer, token) = client.identify(externalUserId, cache.deviceId())
+
+        // Another user's entitlements must not leak into this one.
+        if (getCurrentCustomer()?.externalId != externalUserId) {
+            cache.clearAll()
+            _entitlementsFlow.value = emptyList()
+        }
+
+        currentCustomer = customer
+        cache.saveSession(customer, token)
+        return customer
+    }
+
+    /** Runs with the cached token; identifies again if it is missing or rejected (it expires). */
+    private suspend fun requestEntitlements(client: APIClient, customer: Customer): List<String> {
+        val cache = cacheManager
+            ?: throw SubfayException.InvalidConfiguration("Cache not initialized")
+
+        cache.loadToken()?.let { token ->
+            try {
+                return client.fetchEntitlements(token, cache.deviceId())
+            } catch (e: SubfayException.ServerError) {
+                if (e.statusCode != 401) throw e
+            }
+        }
+
+        authenticate(customer.externalId)
+        val token = cache.loadToken()
+            ?: throw SubfayException.AuthenticationError("No customer identified")
+        return client.fetchEntitlements(token, cache.deviceId())
+    }
+
     private suspend fun fetchEntitlementsFromServer(customer: Customer): List<String> {
         val client = apiClient
             ?: throw SubfayException.InvalidConfiguration("API client not initialized")
 
         SubfayLogger.log("Fetching entitlements from server", LogLevel.DEBUG)
 
-        val entitlements = client.fetchEntitlements(customer.externalId)
+        val entitlements = requestEntitlements(client, customer)
 
         // Update cache
         cacheManager?.saveEntitlements(entitlements)
@@ -202,7 +250,8 @@ data class ConfigOptions(
 
 enum class Environment(val baseURL: String) {
     PRODUCTION("https://api.subfay.com"),
-    SANDBOX("https://sandbox-api.subfay.com")
+    // Same host: the backend reads the environment from the key (pk_test_ / pk_live_).
+    SANDBOX("https://api.subfay.com")
 }
 
 enum class LogLevel(val value: Int) {
@@ -234,18 +283,48 @@ internal class APIClient(private val configuration: Configuration) {
         .writeTimeout(configuration.options.timeout, TimeUnit.MILLISECONDS)
         .build()
 
-    suspend fun fetchEntitlements(externalCustomerId: String): List<String> =
-        withContext(Dispatchers.IO) {
-            val baseURL = configuration.options.baseURL ?: configuration.environment.baseURL
-            val url = "$baseURL/entitlements/$externalCustomerId"
+    /** Returns the backend's customer and the token that authorises their requests. */
+    suspend fun identify(externalUserId: String, deviceId: String): Pair<Customer, String> {
+        val body = JSONObject()
+            .put("externalId", externalUserId)
+            .put("deviceId", deviceId)
+            .toString()
+            .toRequestBody("application/json".toMediaType())
 
-            val request = Request.Builder()
-                .url(url)
-                .get()
-                .addHeader("X-API-Key", configuration.apiKey)
-                .addHeader("Content-Type", "application/json")
-                .addHeader("User-Agent", "Subfay/Android/1.0.0")
-                .build()
+        val data = send(request("/customers/identify", deviceId).post(body)).getJSONObject("data")
+
+        val customer = Customer(
+            id = data.getString("customerId"),
+            externalId = externalUserId,
+            email = null,
+            displayName = null
+        )
+        return customer to data.getString("token")
+    }
+
+    suspend fun fetchEntitlements(token: String, deviceId: String): List<String> {
+        val entitlements = send(
+            request("/customers/me/entitlements", deviceId).addHeader("Authorization", "Bearer $token")
+        ).getJSONArray("data")
+
+        return List(entitlements.length()) { entitlements.getJSONObject(it) }
+            .filter { it.getBoolean("isActive") }
+            .map { it.getString("key") }
+            .distinct()
+    }
+
+    private fun request(path: String, deviceId: String): Request.Builder {
+        val baseURL = configuration.options.baseURL ?: configuration.environment.baseURL
+        return Request.Builder()
+            .url(baseURL + path)
+            .addHeader("X-API-Key", configuration.apiKey)
+            .addHeader("X-Device-Id", deviceId)
+            .addHeader("User-Agent", "Subfay/Android/1.0.0")
+    }
+
+    private suspend fun send(builder: Request.Builder): JSONObject =
+        withContext(Dispatchers.IO) {
+            val request = builder.build()
 
             val response = client.newCall(request).execute()
 
@@ -257,13 +336,7 @@ internal class APIClient(private val configuration: Configuration) {
             val responseBody = response.body?.string()
                 ?: throw SubfayException.NetworkError("Empty response body")
 
-            val json = JSONObject(responseBody)
-            val dataObject = json.getJSONObject("data")
-            val entitlementsArray = dataObject.getJSONArray("entitlements")
-
-            List(entitlementsArray.length()) { index ->
-                entitlementsArray.getString(index)
-            }
+            JSONObject(responseBody)
         }
 }
 
@@ -280,19 +353,34 @@ internal class CacheManager(
 
     companion object {
         private const val KEY_CUSTOMER = "subfay_customer"
+        private const val KEY_TOKEN = "subfay_token"
+        private const val KEY_DEVICE_ID = "subfay_device_id"
         private const val KEY_ENTITLEMENTS = "subfay_entitlements"
         private const val KEY_LAST_SYNC = "subfay_last_sync"
     }
 
-    fun saveCustomer(customer: Customer) {
+    fun saveSession(customer: Customer, token: String) {
         val json = JSONObject().apply {
             put("id", customer.id)
             put("externalId", customer.externalId)
             put("email", customer.email)
             put("displayName", customer.displayName)
         }
-        prefs.edit().putString(KEY_CUSTOMER, json.toString()).apply()
+        prefs.edit()
+            .putString(KEY_CUSTOMER, json.toString())
+            .putString(KEY_TOKEN, token)
+            .apply()
     }
+
+    fun loadToken(): String? = prefs.getString(KEY_TOKEN, null)
+
+    /** The backend binds the token to a device, so this id outlives logout. */
+    @Synchronized
+    fun deviceId(): String =
+        prefs.getString(KEY_DEVICE_ID, null)
+            ?: java.util.UUID.randomUUID().toString().also {
+                prefs.edit().putString(KEY_DEVICE_ID, it).apply()
+            }
 
     fun loadCustomer(): Customer? {
         val json = prefs.getString(KEY_CUSTOMER, null) ?: return null
@@ -330,6 +418,7 @@ internal class CacheManager(
     fun clearAll() {
         prefs.edit()
             .remove(KEY_CUSTOMER)
+            .remove(KEY_TOKEN)
             .remove(KEY_ENTITLEMENTS)
             .remove(KEY_LAST_SYNC)
             .apply()
