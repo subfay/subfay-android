@@ -61,13 +61,20 @@ class FakeBilling : BillingBridge {
     var outcome: StorePurchaseOutcome = StorePurchaseOutcome.Cancelled
     var owned = listOf<StoreTransaction>()
     val purchases = mutableListOf<Pair<String, String?>>()
+    val replacements = mutableListOf<StoreReplacement?>()
     val finished = mutableListOf<Pair<String, Boolean>>()
     var listener: ((StoreTransaction) -> Unit)? = null
 
     override suspend fun products(ids: List<String>) = productList.filter { it.id in ids }
 
-    override suspend fun purchase(activity: Any, productId: String, accountId: String?): StorePurchaseOutcome {
+    override suspend fun purchase(
+        activity: Any,
+        productId: String,
+        accountId: String?,
+        replacing: StoreReplacement?,
+    ): StorePurchaseOutcome {
         purchases += productId to accountId
+        replacements += replacing
         return outcome
     }
 
@@ -82,8 +89,10 @@ class FakeBilling : BillingBridge {
     }
 }
 
-fun tx(product: String, token: String, acknowledged: Boolean = false, pending: Boolean = false) =
-    StoreTransaction(product, token, "com.example.app", null, acknowledged, pending)
+fun tx(product: String, token: String, acknowledged: Boolean = false, pending: Boolean = false, subscription: Boolean = false) =
+    StoreTransaction(product, token, "com.example.app", null, acknowledged, pending, subscription)
+
+fun sub(product: String) = StoreProduct(product, product, "", "€4.99", 4_990_000, "EUR", isSubscription = true)
 
 internal fun client(
     server: FakeServer,

@@ -183,7 +183,12 @@ internal class SubfayClient(
 
     // MARK: Purchases
 
-    suspend fun purchase(activity: Any, productId: String, consumable: Boolean?): PurchaseResult {
+    suspend fun purchase(
+        activity: Any,
+        productId: String,
+        consumable: Boolean?,
+        planChange: PlanChange = PlanChange.Automatic(),
+    ): PurchaseResult {
         val id = productId.trim()
         val store = billing ?: throw SubfayException.InvalidConfiguration(
             "Purchases are off (handlesStoreTransactions is false). Validate with validatePurchase.")
@@ -193,7 +198,8 @@ internal class SubfayClient(
         if (!started) throw SubfayException.PurchaseInProgress()
         try {
             SubfayLogger.log("Purchasing $id", LogLevel.DEBUG)
-            val transaction = when (val outcome = store.purchase(activity, id, accountId)) {
+            val replacing = if (consumable == true) null else replacementFor(store, id, planChange)
+            val transaction = when (val outcome = store.purchase(activity, id, accountId, replacing)) {
                 is StorePurchaseOutcome.Cancelled -> return PurchaseResult.Cancelled
                 is StorePurchaseOutcome.Pending -> return PurchaseResult.Pending
                 is StorePurchaseOutcome.Success -> outcome.transaction
@@ -211,6 +217,40 @@ internal class SubfayClient(
             return PurchaseResult.Purchased(verdict)
         } finally {
             synchronized(lock) { purchasing.remove(id) }
+        }
+    }
+
+    /**
+     * The subscription this purchase replaces on Google Play. Play does not end
+     * a subscription when another one is bought, so an upgrade or downgrade
+     * without this left the user paying for both.
+     */
+    private suspend fun replacementFor(store: BillingBridge, productId: String, planChange: PlanChange): StoreReplacement? {
+        if (planChange is PlanChange.None) return null
+        val others = store.ownedPurchases()
+            .filter { it.isSubscription && !it.isPending && it.productId != productId }
+            .distinctBy { it.purchaseToken }
+
+        return when (planChange) {
+            is PlanChange.Replace -> {
+                val old = others.firstOrNull { it.productId == planChange.oldProductId.trim() }
+                    ?: throw SubfayException.StoreError(
+                        "There is no active Google Play subscription to '${planChange.oldProductId}' to replace.")
+                StoreReplacement(old.purchaseToken, planChange.mode)
+            }
+            is PlanChange.Automatic -> {
+                // Only a subscription can replace a subscription.
+                val isSubscription = store.products(listOf(productId)).firstOrNull()?.isSubscription == true
+                when {
+                    !isSubscription || others.isEmpty() -> null
+                    others.size == 1 -> StoreReplacement(others.single().purchaseToken, planChange.mode)
+                    else -> throw SubfayException.InvalidConfiguration(
+                        "The user holds several subscriptions (${others.joinToString { it.productId }}). " +
+                            "Pass PlanChange.Replace(oldProductId) to say which one '$productId' replaces, " +
+                            "or PlanChange.None to buy it alongside them.")
+                }
+            }
+            PlanChange.None -> null
         }
     }
 
