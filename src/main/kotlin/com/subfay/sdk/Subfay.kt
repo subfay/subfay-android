@@ -149,17 +149,28 @@ object Subfay {
      * Buys a plan from the current offering: shows the Google Play sheet, has
      * Subfay's server confirm the purchase with Google, then acknowledges it
      * (or consumes a consumable) and refreshes entitlements.
+     *
+     * [planChange] says what happens to a subscription the user already holds.
+     * By default the user's only other subscription is replaced (an upgrade or
+     * downgrade), so Play does not charge for both. See [PlanChange].
      */
-    suspend fun purchase(activity: Activity, plan: OfferingPlan): PurchaseResult {
+    suspend fun purchase(
+        activity: Activity,
+        plan: OfferingPlan,
+        planChange: PlanChange = PlanChange.Automatic(),
+    ): PurchaseResult {
         val product = plan.products.firstOrNull()?.takeIf { it.storeProductId.isNotEmpty() }
             ?: throw SubfayException.ValidationError("Plan '${plan.identifier}' has no store product.")
         val consumable = product.type.contains("consum", ignoreCase = true) && !product.type.contains("non", ignoreCase = true)
-        return requireClient().purchase(activity, product.storeProductId, consumable)
+        return requireClient().purchase(activity, product.storeProductId, consumable, planChange)
     }
 
     /** Buys a Google Play product by id. See [purchase]. */
-    suspend fun purchase(activity: Activity, productId: String): PurchaseResult =
-        requireClient().purchase(activity, productId, null)
+    suspend fun purchase(
+        activity: Activity,
+        productId: String,
+        planChange: PlanChange = PlanChange.Automatic(),
+    ): PurchaseResult = requireClient().purchase(activity, productId, null, planChange)
 
     /** Restores purchases: has the server check every purchase Google Play holds for this account. */
     suspend fun restorePurchases(): RestoreResult = requireClient().restore()

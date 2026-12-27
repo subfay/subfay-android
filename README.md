@@ -130,6 +130,28 @@ when (val result = Subfay.purchase(activity, plan)) {
 }
 ```
 
+### Upgrades and downgrades
+
+On Google Play, buying a second subscription does not end the first one: both
+run and both are charged. `purchase` therefore replaces the user's only other
+subscription by default, so moving from basic to pro (or back) is one plan
+change. Play ends the old subscription, and Subfay's server moves the
+entitlement to the new tier.
+
+```kotlin
+// Default: replace the only other subscription, unused time credited as time.
+Subfay.purchase(activity, proPlan)
+
+// Charge the price difference now instead.
+Subfay.purchase(activity, proPlan, PlanChange.Automatic(ReplacementMode.CHARGE_PRORATED_PRICE))
+
+// Name the subscription being changed (needed when the user holds several).
+Subfay.purchase(activity, "basic_monthly", PlanChange.Replace("pro_monthly", ReplacementMode.DEFERRED))
+
+// Apps that sell independent subscriptions side by side.
+Subfay.purchase(activity, "sports", PlanChange.None)
+```
+
 ### 5. Check access
 
 ```kotlin

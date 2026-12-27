@@ -95,7 +95,12 @@ class PlayBillingBridge(context: Context) : BillingBridge, PurchasesUpdatedListe
         }
     }
 
-    override suspend fun purchase(activity: Any, productId: String, accountId: String?): StorePurchaseOutcome {
+    override suspend fun purchase(
+        activity: Any,
+        productId: String,
+        accountId: String?,
+        replacing: StoreReplacement?,
+    ): StorePurchaseOutcome {
         val host = activity as? Activity ?: throw SubfayException.InvalidConfiguration("purchase needs an Activity.")
         val billing = ready()
         val product = details[productId] ?: run {
@@ -111,6 +116,17 @@ class PlayBillingBridge(context: Context) : BillingBridge, PurchasesUpdatedListe
         }
         val flow = BillingFlowParams.newBuilder().setProductDetailsParamsList(listOf(productParams.build()))
         accountId?.let { flow.setObfuscatedAccountId(it) }
+        if (replacing != null && product.productType == BillingClient.ProductType.SUBS) {
+            // Without this Play starts a second subscription next to the old one
+            // and charges both. With it Play ends the old one and links the new
+            // purchase to it (linkedPurchaseToken), which is how Subfay's server
+            // keeps the same customer and moves the entitlement.
+            flow.setSubscriptionUpdateParams(
+                BillingFlowParams.SubscriptionUpdateParams.newBuilder()
+                    .setOldPurchaseToken(replacing.oldPurchaseToken)
+                    .setSubscriptionReplacementMode(playMode(replacing.mode))
+                    .build())
+        }
 
         val deferred = CompletableDeferred<StorePurchaseOutcome>()
         synchronized(lock) { pending = productId to deferred }
@@ -125,6 +141,14 @@ class PlayBillingBridge(context: Context) : BillingBridge, PurchasesUpdatedListe
             }
         }
         return deferred.await()
+    }
+
+    private fun playMode(mode: ReplacementMode): Int = when (mode) {
+        ReplacementMode.WITH_TIME_PRORATION -> BillingFlowParams.SubscriptionUpdateParams.ReplacementMode.WITH_TIME_PRORATION
+        ReplacementMode.CHARGE_PRORATED_PRICE -> BillingFlowParams.SubscriptionUpdateParams.ReplacementMode.CHARGE_PRORATED_PRICE
+        ReplacementMode.CHARGE_FULL_PRICE -> BillingFlowParams.SubscriptionUpdateParams.ReplacementMode.CHARGE_FULL_PRICE
+        ReplacementMode.WITHOUT_PRORATION -> BillingFlowParams.SubscriptionUpdateParams.ReplacementMode.WITHOUT_PRORATION
+        ReplacementMode.DEFERRED -> BillingFlowParams.SubscriptionUpdateParams.ReplacementMode.DEFERRED
     }
 
     private fun complete(outcome: StorePurchaseOutcome) {
@@ -167,7 +191,8 @@ class PlayBillingBridge(context: Context) : BillingBridge, PurchasesUpdatedListe
         suspendCancellableCoroutine { cont ->
             billing.queryPurchasesAsync(QueryPurchasesParams.newBuilder().setProductType(type).build()) { result, list ->
                 if (result.responseCode == BillingClient.BillingResponseCode.OK) {
-                    cont.resume(list.filter { it.purchaseState != Purchase.PurchaseState.UNSPECIFIED_STATE }.map(::map))
+                    cont.resume(list.filter { it.purchaseState != Purchase.PurchaseState.UNSPECIFIED_STATE }
+                        .map { map(it, isSubscription = type == BillingClient.ProductType.SUBS) })
                 } else {
                     cont.resumeWithException(storeError("Could not read Google Play purchases", result))
                 }
@@ -207,13 +232,14 @@ class PlayBillingBridge(context: Context) : BillingBridge, PurchasesUpdatedListe
         }
     }
 
-    private fun map(purchase: Purchase) = StoreTransaction(
+    private fun map(purchase: Purchase, isSubscription: Boolean = false) = StoreTransaction(
         productId = purchase.products.firstOrNull() ?: "",
         purchaseToken = purchase.purchaseToken,
         packageName = purchase.packageName,
         orderId = purchase.orderId,
         isAcknowledged = purchase.isAcknowledged,
-        isPending = purchase.purchaseState == Purchase.PurchaseState.PENDING)
+        isPending = purchase.purchaseState == Purchase.PurchaseState.PENDING,
+        isSubscription = isSubscription)
 
     private fun storeError(what: String, result: BillingResult) =
         SubfayException.StoreError("$what (code ${result.responseCode}): ${result.debugMessage}", result.responseCode)

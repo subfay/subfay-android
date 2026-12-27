@@ -304,6 +304,65 @@ class SubfayClientTest {
         val d = SubfayDates.parse("2026-12-18T10:20:30.123Z")!!
         assertEquals(d, SubfayDates.parse(SubfayDates.format(d)))
     }
+
+    // Plan changes: Play runs two subscriptions side by side unless the
+    // purchase names the one it replaces.
+
+    @Test fun upgradeReplacesTheOnlyOtherSubscription() = runBlocking<Unit> {
+        server.standard()
+        server.on("POST", "/iap/validate", data = JSONObject().put("isValid", true))
+        billing.productList = listOf(sub("pro_monthly"))
+        billing.owned = listOf(tx("basic_monthly", "tok-basic", acknowledged = true, subscription = true))
+        billing.outcome = StorePurchaseOutcome.Success(tx("pro_monthly", "tok-pro"))
+        val c = client(server, billing)
+        c.identify("u1")
+
+        assertTrue(c.purchase(Any(), "pro_monthly", null) is PurchaseResult.Purchased)
+        assertEquals(listOf<StoreReplacement?>(StoreReplacement("tok-basic", ReplacementMode.WITH_TIME_PRORATION)),
+            billing.replacements)
+    }
+
+    @Test fun firstSubscriptionAndOneTimeProductsReplaceNothing() = runBlocking<Unit> {
+        server.standard()
+        server.on("POST", "/iap/validate", data = JSONObject().put("isValid", true))
+        billing.productList = listOf(sub("pro_monthly"))
+        billing.owned = listOf(tx("lifetime", "tok-life", acknowledged = true))
+        billing.outcome = StorePurchaseOutcome.Success(tx("pro_monthly", "tok-pro"))
+        val c = client(server, billing)
+        c.identify("u1")
+
+        c.purchase(Any(), "pro_monthly", null)
+        billing.owned = listOf(tx("pro_monthly", "tok-pro", acknowledged = true, subscription = true))
+        billing.outcome = StorePurchaseOutcome.Success(tx("coins_100", "tok-c"))
+        c.purchase(Any(), "coins_100", consumable = true)
+
+        assertEquals(listOf<StoreReplacement?>(null, null), billing.replacements)
+    }
+
+    @Test fun explicitReplacementAndOptOut() = runBlocking<Unit> {
+        server.standard()
+        server.on("POST", "/iap/validate", data = JSONObject().put("isValid", true))
+        billing.productList = listOf(sub("sports"))
+        billing.owned = listOf(
+            tx("news", "tok-news", acknowledged = true, subscription = true),
+            tx("basic", "tok-basic", acknowledged = true, subscription = true))
+        billing.outcome = StorePurchaseOutcome.Success(tx("sports", "tok-sports"))
+        val c = client(server, billing)
+        c.identify("u1")
+
+        // Two others held: the SDK will not guess which one is being changed.
+        assertThrowsSuspend<SubfayException.InvalidConfiguration> { c.purchase(Any(), "sports", null) }
+        assertTrue(billing.purchases.isEmpty())
+
+        c.purchase(Any(), "sports", null, PlanChange.Replace("basic", ReplacementMode.DEFERRED))
+        c.purchase(Any(), "sports", null, PlanChange.None)
+        assertEquals(
+            listOf<StoreReplacement?>(StoreReplacement("tok-basic", ReplacementMode.DEFERRED), null),
+            billing.replacements)
+        assertThrowsSuspend<SubfayException.StoreError> {
+            c.purchase(Any(), "sports", null, PlanChange.Replace("missing"))
+        }
+    }
 }
 
 inline fun <reified T : Throwable> assertThrows(block: () -> Unit): T {
